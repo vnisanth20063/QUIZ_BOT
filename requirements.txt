@@ -1,0 +1,9 @@
+streamlit
+pymupdf
+python-dotenv
+pydantic
+groq
+langchain-text-splitters
+langchain-huggingface
+langchain-chroma
+sentence-transformers
