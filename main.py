@@ -119,10 +119,13 @@ def create_vector_store(chunks, embeddings):
 # 9. CREATE RETRIEVER
 # ============================================================
 
-def create_retriever(vector_store):
+def create_retriever(vector_store, num_questions):
+
+    # More questions → retrieve more PDF chunks
+    k = min(max(num_questions, 3), 10)
 
     return vector_store.as_retriever(
-        search_kwargs={"k": 3}
+        search_kwargs={"k": k}
     )
 
 
@@ -140,13 +143,18 @@ Use ONLY the information provided in the PDF context below.
 PDF CONTEXT:
 {context}
 
-Generate {num_questions} multiple-choice questions.
+Generate EXACTLY {num_questions} multiple-choice questions.
 
-For each question:
-- Create exactly 4 options: A, B, C, and D.
+IMPORTANT RULES:
+
+- Generate exactly {num_questions} questions.
+- Do not generate fewer questions.
+- Do not generate more questions.
+- Each question must have exactly 4 options.
+- Options must be A, B, C, and D.
 - There must be exactly one correct answer.
-- The answer must be one of A, B, C, or D.
-- Give a short explanation.
+- The answer must be A, B, C, or D.
+- Give a short explanation for every question.
 - Use only information supported by the PDF context.
 - Do not invent facts.
 - Make the questions clear and relevant.
@@ -159,10 +167,18 @@ For each question:
 # 11. VALIDATE QUIZ
 # ============================================================
 
-def validate_quiz(quiz):
+def validate_quiz(quiz, expected_count):
 
     if not quiz.questions:
         return False, "No questions were generated."
+
+    # Check exact number of questions
+    if len(quiz.questions) != expected_count:
+
+        return False, (
+            f"Expected {expected_count} questions, "
+            f"but AI generated {len(quiz.questions)}."
+        )
 
     for q in quiz.questions:
 
@@ -170,15 +186,23 @@ def validate_quiz(quiz):
             return False, "A question is empty."
 
         if len(q.options) != 4:
-            return False, "A question does not have exactly 4 options."
+            return False, (
+                "A question does not have exactly "
+                "4 options."
+            )
 
         required_options = {"A", "B", "C", "D"}
 
         if set(q.options.keys()) != required_options:
-            return False, "Options must contain A, B, C and D."
+            return False, (
+                "Options must contain A, B, C and D."
+            )
 
         if q.answer not in q.options:
-            return False, "The correct answer is not one of the options."
+            return False, (
+                "The correct answer is not "
+                "one of the options."
+            )
 
         if not q.explanation.strip():
             return False, "An explanation is empty."
@@ -187,7 +211,7 @@ def validate_quiz(quiz):
 
 
 # ============================================================
-# 12. CHECK STUDENT ANSWERS
+# 12. CALCULATE SCORE
 # ============================================================
 
 def calculate_score(quiz, student_answers):
@@ -245,7 +269,6 @@ uploaded_file = st.file_uploader(
 
 if uploaded_file is not None:
 
-    # Only process a new PDF
     file_id = (
         uploaded_file.name,
         uploaded_file.size
@@ -253,9 +276,9 @@ if uploaded_file is not None:
 
     if st.session_state.get("file_id") != file_id:
 
-        # Clear previous quiz
         st.session_state.quiz = None
         st.session_state.submitted = False
+        st.session_state.student_answers = []
 
         with st.spinner("Extracting PDF text..."):
 
@@ -269,7 +292,9 @@ if uploaded_file is not None:
 
         else:
 
-            with st.spinner("Cleaning and chunking text..."):
+            with st.spinner(
+                "Cleaning and chunking text..."
+            ):
 
                 clean = clean_text(text)
 
@@ -297,55 +322,85 @@ if (
         "Number of questions",
         min_value=1,
         max_value=20,
-        value=5
+        value=5,
+        step=1
     )
 
     if st.button("Generate Quiz"):
 
-        with st.spinner("Creating embeddings..."):
+        try:
 
-            embeddings = create_embeddings()
+            with st.spinner("Creating embeddings..."):
 
-        with st.spinner("Creating vector store..."):
+                embeddings = create_embeddings()
 
-            vector_store = create_vector_store(
-                st.session_state.chunks,
-                embeddings
-            )
+            with st.spinner("Creating vector store..."):
 
-        retriever = create_retriever(vector_store)
+                vector_store = create_vector_store(
+                    st.session_state.chunks,
+                    embeddings
+                )
 
-        # Ask retriever for relevant content
-        docs = retriever.invoke(
-            "Important concepts and information from this PDF"
-        )
-
-        context = "\n\n".join(
-            doc.page_content
-            for doc in docs
-        )
-
-        with st.spinner("Generating quiz with AI..."):
-
-            quiz = generate_quiz(
-                context,
+            retriever = create_retriever(
+                vector_store,
                 int(num_questions)
             )
 
-        valid, message = validate_quiz(quiz)
+            docs = retriever.invoke(
+                "Important concepts, facts, definitions, "
+                "examples, and information from this PDF"
+            )
 
-        if valid:
+            context = "\n\n".join(
+                doc.page_content
+                for doc in docs
+            )
 
-            st.session_state.quiz = quiz
-            st.session_state.submitted = False
+            with st.spinner(
+                f"Generating {int(num_questions)} questions..."
+            ):
 
-            st.success("Quiz generated successfully!")
+                quiz = generate_quiz(
+                    context,
+                    int(num_questions)
+                )
 
-        else:
+            valid, message = validate_quiz(
+                quiz,
+                int(num_questions)
+            )
+
+            if valid:
+
+                st.session_state.quiz = quiz
+                st.session_state.submitted = False
+                st.session_state.student_answers = []
+
+                st.success(
+                    f"{int(num_questions)} questions "
+                    "generated successfully!"
+                )
+
+            else:
+
+                st.error(
+                    f"Quiz validation failed: {message}"
+                )
+
+        except Exception as e:
 
             st.error(
-                f"Quiz validation failed: {message}"
+                "Quiz generation failed."
             )
+
+            st.info(
+                "Try a smaller number of questions "
+                "or generate the quiz again."
+            )
+
+            # Show error only when running locally
+            if os.getenv("STREAMLIT_ENV") != "cloud":
+                st.exception(e)
 
 
 # ============================================================
@@ -417,7 +472,10 @@ if (
 ):
 
     quiz = st.session_state.quiz
-    student_answers = st.session_state.student_answers
+
+    student_answers = (
+        st.session_state.student_answers
+    )
 
     st.divider()
 
@@ -453,13 +511,15 @@ if (
         if student_answer == q.answer:
 
             st.success(
-                f"Your answer: {student_answer} — Correct"
+                f"Your answer: "
+                f"{student_answer} — Correct"
             )
 
         else:
 
             st.error(
-                f"Your answer: {student_answer} — Wrong"
+                f"Your answer: "
+                f"{student_answer} — Wrong"
             )
 
             st.warning(
@@ -471,9 +531,9 @@ if (
         )
 
 
-
+# ============================================================
 # 20. RESET
-
+# ============================================================
 
 if st.button("Generate New Quiz"):
 
