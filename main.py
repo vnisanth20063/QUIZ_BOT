@@ -547,7 +547,7 @@ if (
         value=10,
         step=1
     )
-    
+
 if num_questions < 10:
     st.error("Minimum 10 questions are required.")
     st.stop()
@@ -558,7 +558,7 @@ if num_questions > 20:
     # 20. GENERATE QUIZ
     # ========================================================
 
-if st.button(
+    if st.button(
         "Generate Quiz"
     ):
 
