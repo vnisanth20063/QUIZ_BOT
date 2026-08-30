@@ -1,3 +1,4 @@
+import os
 import json
 import re
 
@@ -5,31 +6,46 @@ import streamlit as st
 import pymupdf
 
 from dotenv import load_dotenv
-from groq import Groq
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 # ============================================================
-# 1. LOAD ENVIRONMENT
+# 1. LOAD ENVIRONMENT VARIABLES
 # ============================================================
 
 load_dotenv()
 
-client = Groq()
+if not os.getenv("GROQ_API_KEY"):
+    st.error("GROQ_API_KEY is not configured.")
+    st.stop()
 
 
 # ============================================================
-# 2. PDF TEXT EXTRACTION
+# 2. CREATE LLM
+# ============================================================
+
+@st.cache_resource
+def create_llm():
+
+    return ChatGroq(
+        model="llama-3.1-8b-instant",
+        temperature=0
+    )
+
+
+# ============================================================
+# 3. EXTRACT TEXT FROM PDF
 # ============================================================
 
 def extract_text(uploaded_file):
 
     pdf_bytes = uploaded_file.getvalue()
 
-    full_text = ""
+    text = ""
 
     with pymupdf.open(
         stream=pdf_bytes,
@@ -37,40 +53,52 @@ def extract_text(uploaded_file):
     ) as pdf:
 
         for page in pdf:
-            full_text += page.get_text()
 
-    return full_text
+            page_text = page.get_text()
+
+            text += page_text + "\n"
+
+    return text
 
 
 # ============================================================
-# 3. CLEAN TEXT
+# 4. CLEAN TEXT
 # ============================================================
 
 def clean_text(text):
 
-    return re.sub(
+    # Replace multiple whitespace characters
+    # with a single space.
+    text = re.sub(
         r"\s+",
         " ",
         text
-    ).strip()
+    )
+
+    return text.strip()
 
 
 # ============================================================
-# 4. CREATE CHUNKS
+# 5. CREATE TEXT CHUNKS
 # ============================================================
 
 def create_chunks(text):
 
     splitter = RecursiveCharacterTextSplitter(
+
         chunk_size=1000,
+
         chunk_overlap=200
+
     )
 
-    return splitter.split_text(text)
+    chunks = splitter.split_text(text)
+
+    return chunks
 
 
 # ============================================================
-# 5. CREATE EMBEDDING MODEL
+# 6. CREATE EMBEDDING MODEL
 # ============================================================
 
 @st.cache_resource
@@ -82,78 +110,107 @@ def create_embeddings():
 
 
 # ============================================================
-# 6. CREATE VECTOR STORE
+# 7. CREATE VECTOR STORE
 # ============================================================
 
-def create_vector_store(chunks, embeddings):
+def create_vector_store(
+    chunks,
+    embeddings
+):
 
-    return Chroma.from_texts(
+    vector_store = Chroma.from_texts(
+
         texts=chunks,
+
         embedding=embeddings
+
     )
 
+    return vector_store
+
 
 # ============================================================
-# 7. CREATE RETRIEVER
+# 8. CREATE RETRIEVER
 # ============================================================
 
 def create_retriever(vector_store):
 
-    return vector_store.as_retriever(
+    retriever = vector_store.as_retriever(
+
         search_kwargs={
             "k": 8
         }
+
     )
+
+    return retriever
 
 
 # ============================================================
-# 8. RETRIEVE PDF CONTEXT
+# 9. RETRIEVE CONTEXT USING RAG
 # ============================================================
 
 def retrieve_context(retriever):
 
-    docs = retriever.invoke(
-        "Important concepts, facts, definitions, "
-        "examples and information from the PDF"
-    )
+    query = """
+    Find the important facts, concepts,
+    definitions, explanations and examples
+    from the provided PDF that can be used
+    to create meaningful multiple-choice questions.
+    """
+
+    documents = retriever.invoke(query)
 
     context = "\n\n".join(
-        doc.page_content
-        for doc in docs
+
+        document.page_content
+
+        for document in documents
+
     )
 
     return context
 
 
 # ============================================================
-# 9. GENERATE QUIZ
+# 10. GENERATE QUIZ USING CHATGROQ
 # ============================================================
 
-def generate_quiz(context, number_of_questions):
+def generate_quiz(
+    llm,
+    context,
+    number_of_questions
+):
 
     prompt = f"""
-You are a quiz generator.
+You are a professional quiz generator.
 
-Generate exactly {number_of_questions} multiple-choice questions
-using ONLY the information present in the PDF context below.
+Generate exactly {number_of_questions}
+multiple-choice questions from the provided
+PDF content.
 
-PDF CONTEXT:
+IMPORTANT RULES:
+
+1. Use ONLY the provided PDF content.
+2. Do not use outside knowledge.
+3. Do not invent information.
+4. Every question must be answerable from the PDF.
+5. Generate exactly {number_of_questions} questions.
+6. Each question must have exactly four options.
+7. Options must be A, B, C and D.
+8. There must be exactly one correct answer.
+9. The answer must be A, B, C or D.
+10. Give a short explanation for every answer.
+11. Do not repeat questions.
+12. Return ONLY valid JSON.
+13. Do not add markdown.
+14. Do not add ```json.
+
+PDF CONTENT:
+
 {context}
 
-RULES:
-
-1. Generate exactly {number_of_questions} questions.
-2. Every question must be answerable from the PDF context.
-3. Do not use outside knowledge.
-4. Do not invent facts.
-5. Each question must have exactly four options.
-6. Options must be A, B, C and D.
-7. There must be exactly one correct answer.
-8. The answer must be A, B, C or D.
-9. Give a short explanation based on the PDF.
-10. Do not repeat questions.
-
-Return ONLY valid JSON in this format:
+Return exactly this JSON structure:
 
 {{
     "questions": [
@@ -166,67 +223,112 @@ Return ONLY valid JSON in this format:
                 "D": "Option D"
             }},
             "answer": "A",
-            "explanation": "Explanation based on the PDF"
+            "explanation": "Explanation based only on the PDF."
         }}
     ]
 }}
 """
 
-    response = client.chat.completions.create(
+    response = llm.invoke(prompt)
 
-        model="openai/gpt-oss-20b",
+    raw_response = response.content
 
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
+    return raw_response
 
-        temperature=0,
 
-        response_format={
-            "type": "json_object"
-        }
+# ============================================================
+# 11. CONVERT JSON STRING → PYTHON DICT
+# ============================================================
+
+def parse_quiz(raw_response):
+
+    # Remove accidental markdown fences
+    raw_response = raw_response.strip()
+
+    raw_response = re.sub(
+        r"^```json\s*",
+        "",
+        raw_response,
+        flags=re.IGNORECASE
     )
 
-    content = response.choices[0].message.content
+    raw_response = re.sub(
+        r"^```\s*",
+        "",
+        raw_response
+    )
 
-    quiz = json.loads(content)
+    raw_response = re.sub(
+        r"\s*```$",
+        "",
+        raw_response
+    )
+
+    quiz = json.loads(
+        raw_response
+    )
 
     return quiz
 
 
 # ============================================================
-# 10. VALIDATE GENERATED QUIZ
+# 12. VALIDATE GENERATED QUIZ STRUCTURE
 # ============================================================
 
-def validate_quiz(quiz, expected_count):
+def validate_quiz(
+    quiz,
+    expected_questions
+):
 
+    # Check top-level object
     if not isinstance(quiz, dict):
-        return False, "Quiz must be a dictionary."
 
+        return False, "Quiz is not a dictionary."
+
+
+    # Check questions field
     if "questions" not in quiz:
+
         return False, "Questions field is missing."
+
 
     questions = quiz["questions"]
 
+
+    # Check questions is a list
     if not isinstance(questions, list):
+
         return False, "Questions must be a list."
 
-    if len(questions) != expected_count:
+
+    # Check number of questions
+    if len(questions) != expected_questions:
+
         return (
             False,
-            f"Expected {expected_count} questions "
+            f"Expected {expected_questions} questions "
             f"but received {len(questions)}."
         )
 
-    required_options = {"A", "B", "C", "D"}
 
+    required_options = {
+        "A",
+        "B",
+        "C",
+        "D"
+    }
+
+
+    # Validate every question
     for question in questions:
 
-        if not isinstance(question, dict):
+        if not isinstance(
+            question,
+            dict
+        ):
+
             return False, "Invalid question format."
+
 
         required_fields = {
             "question",
@@ -235,38 +337,82 @@ def validate_quiz(quiz, expected_count):
             "explanation"
         }
 
-        if not required_fields.issubset(question.keys()):
-            return False, "A question is missing required fields."
 
-        if not question["question"].strip():
-            return False, "A question is empty."
+        if not required_fields.issubset(
+            question.keys()
+        ):
 
+            return (
+                False,
+                "Question is missing required fields."
+            )
+
+
+        # Validate question text
+        if not isinstance(
+            question["question"],
+            str
+        ):
+
+            return False, "Question must be text."
+
+
+        # Validate options
         options = question["options"]
 
-        if not isinstance(options, dict):
+        if not isinstance(
+            options,
+            dict
+        ):
+
             return False, "Options must be a dictionary."
 
+
         if set(options.keys()) != required_options:
-            return False, "Options must contain A, B, C and D."
 
+            return (
+                False,
+                "Options must contain A, B, C and D."
+            )
+
+
+        # Validate answer
         if question["answer"] not in required_options:
-            return False, "Invalid correct answer."
 
-        if not question["explanation"].strip():
-            return False, "Explanation is empty."
+            return (
+                False,
+                "Correct answer must be A, B, C or D."
+            )
+
+
+        # Validate explanation
+        if not isinstance(
+            question["explanation"],
+            str
+        ):
+
+            return (
+                False,
+                "Explanation must be text."
+            )
+
 
     return True, "Quiz is valid."
 
 
 # ============================================================
-# 11. VALIDATE STUDENT ANSWERS
+# 13. VALIDATE USER ANSWERS
 # ============================================================
 
-def calculate_score(quiz, student_answers):
+def calculate_score(
+    quiz,
+    student_answers
+):
 
     score = 0
 
     questions = quiz["questions"]
+
 
     for question, student_answer in zip(
         questions,
@@ -275,123 +421,160 @@ def calculate_score(quiz, student_answers):
 
         correct_answer = question["answer"]
 
+
         if student_answer == correct_answer:
+
             score += 1
+
 
     total = len(questions)
 
+
     percentage = (
-        score / total * 100
+        (score / total) * 100
         if total > 0
         else 0
     )
+
 
     return score, total, percentage
 
 
 # ============================================================
-# 12. STREAMLIT CONFIG
+# 14. STREAMLIT CONFIGURATION
 # ============================================================
 
 st.set_page_config(
+
     page_title="PDF Quiz Generator",
-    page_icon="📝"
+
+    page_icon="📝",
+
+    layout="centered"
+
 )
 
 
 # ============================================================
-# 13. TITLE
+# 15. TITLE
 # ============================================================
 
-st.title("PDF Quiz Generator")
+st.title("📚 PDF Quiz Generator")
 
 st.write(
-    "Upload a PDF, generate a quiz from its content, "
-    "and test your knowledge."
+    "Upload a PDF and generate a quiz "
+    "from its content using RAG."
 )
 
 
 # ============================================================
-# 14. PDF UPLOAD
-# ============================================================
-
-uploaded_file = st.file_uploader(
-    "Upload your PDF",
-    type=["pdf"]
-)
-
-
-# ============================================================
-# 15. INITIALIZE SESSION STATE
+# 16. SESSION STATE
 # ============================================================
 
 if "quiz" not in st.session_state:
+
     st.session_state.quiz = None
 
-if "submitted" not in st.session_state:
-    st.session_state.submitted = False
 
-if "student_answers" not in st.session_state:
-    st.session_state.student_answers = []
+if "processed_file" not in st.session_state:
 
-if "file_id" not in st.session_state:
-    st.session_state.file_id = None
+    st.session_state.processed_file = None
+
 
 if "chunks" not in st.session_state:
+
     st.session_state.chunks = None
 
 
+if "submitted" not in st.session_state:
+
+    st.session_state.submitted = False
+
+
+if "student_answers" not in st.session_state:
+
+    st.session_state.student_answers = []
+
+
 # ============================================================
-# 16. PROCESS PDF
+# 17. UPLOAD PDF
+# ============================================================
+
+uploaded_file = st.file_uploader(
+
+    "Upload your PDF",
+
+    type=["pdf"]
+
+)
+
+
+# ============================================================
+# 18. PROCESS PDF
 # ============================================================
 
 if uploaded_file is not None:
 
-    file_id = (
+    current_file = (
         uploaded_file.name,
         uploaded_file.size
     )
 
-    if st.session_state.file_id != file_id:
 
-        st.session_state.quiz = None
-        st.session_state.submitted = False
-        st.session_state.student_answers = []
+    # Process only when a new file is uploaded
+    if (
+        st.session_state.processed_file
+        != current_file
+    ):
 
-        with st.spinner("Extracting PDF text..."):
+        with st.spinner(
+            "Extracting text from PDF..."
+        ):
 
             text = extract_text(
                 uploaded_file
             )
 
+
         if not text.strip():
 
             st.error(
-                "No readable text was found in the PDF."
+                "No readable text was found in this PDF."
             )
 
-        else:
+            st.stop()
 
-            with st.spinner(
-                "Cleaning and chunking PDF..."
-            ):
 
-                clean = clean_text(text)
+        with st.spinner(
+            "Cleaning and splitting text..."
+        ):
 
-                chunks = create_chunks(clean)
+            text = clean_text(text)
 
-            st.session_state.file_id = file_id
+            chunks = create_chunks(text)
 
-            st.session_state.chunks = chunks
 
-            st.success(
-                f"PDF processed successfully — "
-                f"{len(chunks)} chunks created."
-            )
+        st.session_state.processed_file = (
+            current_file
+        )
+
+        st.session_state.chunks = chunks
+
+        st.session_state.quiz = None
+
+        st.session_state.submitted = False
+
+        st.session_state.student_answers = []
+
+
+        st.success(
+            f"PDF processed successfully. "
+            f"{len(chunks)} chunks created."
+        )
 
 
 # ============================================================
-# 17. QUESTION COUNT
+# 19. QUESTION COUNT
 # ============================================================
 
 if (
@@ -400,64 +583,78 @@ if (
 ):
 
     number_of_questions = st.number_input(
+
         "Number of questions",
-        min_value=5,
+
+        min_value=1,
+
         max_value=20,
+
         value=10,
+
         step=1
+
     )
 
 
     # ========================================================
-    # 18. GENERATE QUIZ BUTTON
+    # 20. GENERATE QUIZ BUTTON
     # ========================================================
 
-    if st.button("Generate Quiz"):
+    if st.button(
+        "🚀 Generate Quiz",
+        use_container_width=True
+    ):
 
         try:
 
-            number = int(
-                number_of_questions
-            )
-
-
-            # ------------------------------------------------
-            # CREATE EMBEDDINGS
-            # ------------------------------------------------
+            # -----------------------------------------------
+            # Create models
+            # -----------------------------------------------
 
             with st.spinner(
-                "Creating embeddings..."
+                "Loading embedding model..."
             ):
 
                 embeddings = create_embeddings()
 
 
-            # ------------------------------------------------
-            # CREATE VECTOR STORE
-            # ------------------------------------------------
+            with st.spinner(
+                "Loading Groq model..."
+            ):
+
+                llm = create_llm()
+
+
+            # -----------------------------------------------
+            # Create vector store
+            # -----------------------------------------------
 
             with st.spinner(
                 "Creating vector store..."
             ):
 
                 vector_store = create_vector_store(
+
                     st.session_state.chunks,
+
                     embeddings
+
                 )
 
 
-            # ------------------------------------------------
-            # CREATE RETRIEVER
-            # ------------------------------------------------
+            # -----------------------------------------------
+            # Create retriever
+            # -----------------------------------------------
 
             retriever = create_retriever(
                 vector_store
             )
 
 
-            # ------------------------------------------------
-            # RETRIEVE PDF CONTENT
-            # ------------------------------------------------
+            # -----------------------------------------------
+            # RAG retrieval
+            # -----------------------------------------------
 
             with st.spinner(
                 "Retrieving relevant PDF content..."
@@ -471,40 +668,57 @@ if (
             if not context.strip():
 
                 st.error(
-                    "Could not retrieve useful content from the PDF."
+                    "Could not retrieve relevant content."
                 )
 
                 st.stop()
 
 
-            # ------------------------------------------------
-            # GENERATE QUIZ
-            # ------------------------------------------------
+            # -----------------------------------------------
+            # Generate quiz
+            # -----------------------------------------------
 
             with st.spinner(
-                f"Generating {number} questions..."
+                "Generating quiz..."
             ):
 
-                quiz = generate_quiz(
+                raw_response = generate_quiz(
+
+                    llm,
+
                     context,
-                    number
+
+                    int(number_of_questions)
+
                 )
 
 
-            # ------------------------------------------------
-            # VALIDATE GENERATED QUIZ
-            # ------------------------------------------------
+            # -----------------------------------------------
+            # Parse JSON
+            # -----------------------------------------------
+
+            quiz = parse_quiz(
+                raw_response
+            )
+
+
+            # -----------------------------------------------
+            # Validate generated quiz
+            # -----------------------------------------------
 
             valid, message = validate_quiz(
+
                 quiz,
-                number
+
+                int(number_of_questions)
+
             )
 
 
             if not valid:
 
                 st.error(
-                    f"Quiz validation failed: {message}"
+                    f"Generated quiz is invalid: {message}"
                 )
 
             else:
@@ -516,21 +730,29 @@ if (
                 st.session_state.student_answers = []
 
                 st.success(
-                    f"{number} questions generated successfully!"
+                    "Quiz generated successfully!"
                 )
+
+
+        except json.JSONDecodeError:
+
+            st.error(
+                "The LLM did not return valid JSON. "
+                "Please generate the quiz again."
+            )
 
 
         except Exception as e:
 
             st.error(
-                "Quiz generation failed."
+                "Something went wrong while generating the quiz."
             )
 
             st.exception(e)
 
 
 # ============================================================
-# 19. DISPLAY QUIZ
+# 21. DISPLAY QUIZ
 # ============================================================
 
 if st.session_state.quiz is not None:
@@ -539,7 +761,7 @@ if st.session_state.quiz is not None:
 
     st.divider()
 
-    st.header("Quiz")
+    st.header("📝 Quiz")
 
 
     for i, question in enumerate(
@@ -550,13 +772,15 @@ if st.session_state.quiz is not None:
             f"Question {i + 1}"
         )
 
+
         st.write(
             question["question"]
         )
 
+
         st.radio(
 
-            "Choose your answer:",
+            "Select your answer:",
 
             options=[
                 "A",
@@ -566,20 +790,24 @@ if st.session_state.quiz is not None:
             ],
 
             format_func=lambda option,
-            question=question:
+            q=question:
 
                 f"{option}. "
-                f"{question['options'][option]}",
+                f"{q['options'][option]}",
 
             key=f"question_{i}"
+
         )
 
 
     # ========================================================
-    # 20. SUBMIT QUIZ
+    # 22. SUBMIT QUIZ
     # ========================================================
 
-    if st.button("Submit Quiz"):
+    if st.button(
+        "✅ Submit Quiz",
+        use_container_width=True
+    ):
 
         student_answers = []
 
@@ -588,26 +816,25 @@ if st.session_state.quiz is not None:
             len(quiz["questions"])
         ):
 
-            selected_answer = (
-                st.session_state[
-                    f"question_{i}"
-                ]
-            )
+            answer = st.session_state[
+                f"question_{i}"
+            ]
 
             student_answers.append(
-                selected_answer
+                answer
             )
 
 
         score, total, percentage = (
             calculate_score(
+
                 quiz,
+
                 student_answers
+
             )
         )
 
-
-        st.session_state.submitted = True
 
         st.session_state.score = score
 
@@ -619,9 +846,11 @@ if st.session_state.quiz is not None:
             student_answers
         )
 
+        st.session_state.submitted = True
+
 
 # ============================================================
-# 21. RESULT
+# 23. DISPLAY RESULT
 # ============================================================
 
 if (
@@ -635,9 +864,10 @@ if (
         st.session_state.student_answers
     )
 
+
     st.divider()
 
-    st.header("Result")
+    st.header("📊 Result")
 
 
     score = st.session_state.score
@@ -651,13 +881,14 @@ if (
         f"Score: {score}/{total}"
     )
 
+
     st.info(
         f"Percentage: {percentage:.2f}%"
     )
 
 
     # ========================================================
-    # ANSWER REVIEW
+    # 24. ANSWER REVIEW
     # ========================================================
 
     st.subheader("Answer Review")
@@ -673,25 +904,25 @@ if (
         )
     ):
 
-        st.write(
-            f"### Question {i + 1}"
-        )
-
-        st.write(
-            question["question"]
+        st.markdown(
+            f"**Question {i + 1}:** "
+            f"{question['question']}"
         )
 
 
-        if student_answer == question["answer"]:
+        if (
+            student_answer
+            == question["answer"]
+        ):
 
             st.success(
-                f"Your answer: {student_answer} — Correct"
+                f"Your answer: {student_answer} — Correct ✅"
             )
 
         else:
 
             st.error(
-                f"Your answer: {student_answer} — Wrong"
+                f"Your answer: {student_answer} — Wrong ❌"
             )
 
             st.warning(
@@ -706,16 +937,24 @@ if (
         )
 
 
+        st.divider()
+
+
 # ============================================================
-# 22. RESET
+# 25. GENERATE NEW QUIZ
 # ============================================================
 
-if st.button("Generate New Quiz"):
+if st.session_state.quiz is not None:
 
-    st.session_state.quiz = None
+    if st.button(
+        "🔄 Generate New Quiz",
+        use_container_width=True
+    ):
 
-    st.session_state.submitted = False
+        st.session_state.quiz = None
 
-    st.session_state.student_answers = []
+        st.session_state.submitted = False
 
-    st.rerun()
+        st.session_state.student_answers = []
+
+        st.rerun()
